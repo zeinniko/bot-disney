@@ -15,6 +15,20 @@ router = Router()
 
 # Tempat menyimpan objek browser aktif agar tidak langsung close
 ACTIVE_BROWSER_SESSIONS: dict[int, dict] = {}
+BROWSER_SEMAPHORE = asyncio.Semaphore(2)  # Batasi maksimal 2 proses login bersamaan
+SESSION_TTL_SECONDS = 180  # Otomatis tutup browser jika user diam > 3 menit
+
+
+async def block_heavy_resources(route):
+    if route.request.resource_type in ["image", "media", "font"]:
+        await route.abort()
+    elif any(domain in route.request.url for domain in [
+        "google-analytics.com", "googletagmanager.com", "doubleclick.net",
+        "facebook.net", "bam.nr-data.net", "sentry.io", "conviva.com"
+    ]):
+        await route.abort()
+    else:
+        await route.continue_()
 
 
 # =========================================================================
@@ -87,69 +101,86 @@ def build_device_view(devices: list, selected_indices: set) -> tuple[str, Inline
 
 
 def render_code_block(log_list: list) -> str:
-    # Membatasi 10 baris terakhir agar tidak melebihi batas 4096 karakter Telegram
     truncated_logs = log_list[-10:]
     content = "\n".join(truncated_logs)
     return f"```\n{content}\n```"
 
 
 async def close_session(chat_id: int):
-    """Fungsi pembantu untuk menutup browser saat proses selesai / dibatalkan"""
+    """Menutup browser dengan aman dan membatalkan timer auto-close jika ada"""
+    sess = ACTIVE_BROWSER_SESSIONS.pop(chat_id, None)
+    if not sess:
+        return
+
+    timeout_task = sess.get("timeout_task")
+    if timeout_task and not timeout_task.done():
+        timeout_task.cancel()
+
+    for key, method in [("page", "close"), ("context", "close"), ("browser", "close"), ("pw", "stop")]:
+        obj = sess.get(key)
+        if obj:
+            try:
+                await getattr(obj, method)()
+            except Exception:
+                pass
+
+
+def schedule_session_timeout(chat_id: int, delay: int = SESSION_TTL_SECONDS):
+    """Mencegah browser menggantung di RAM VPS jika user tidak menekan tombol apapun"""
     sess = ACTIVE_BROWSER_SESSIONS.get(chat_id)
-    if sess:
+    if not sess:
+        return
+
+    old_task = sess.get("timeout_task")
+    if old_task and not old_task.done():
+        old_task.cancel()
+
+    async def _auto_cleanup():
         try:
-            await sess["page"].close()
-            await sess["context"].close()
-            await sess["browser"].close()
-            await sess["pw"].stop()
-        except Exception:
+            await asyncio.sleep(delay)
+            await close_session(chat_id)
+        except asyncio.CancelledError:
             pass
-        del ACTIVE_BROWSER_SESSIONS[chat_id]
+
+    sess["timeout_task"] = asyncio.create_task(_auto_cleanup())
 
 
 async def fetch_devices_from_page(page) -> list:
-    """Fungsi pembantu membaca elemen daftar device dari DOM"""
+    """Membaca semua daftar device sekaligus dalam 1x eksekusi JS (jauh lebih cepat)"""
     try:
-        await page.wait_for_selector('[data-testid^="device-details-"]', state="attached", timeout=20000)
+        await page.wait_for_selector('[data-testid^="device-details-"]', state="attached", timeout=15000)
     except Exception:
-        pass
-    cards = await page.query_selector_all('[data-testid^="device-details-"]')
-    
-    devices_data = []
-    for idx, card in enumerate(cards, 1):
-        is_current = await card.query_selector('[data-testid="current-device-label"]') is not None
-        
-        device_type_el = await card.query_selector('[data-testid="device-type"] span')
-        device_type = await device_type_el.inner_text() if device_type_el else "Unknown Device"
+        return []
 
-        location_el = await card.query_selector('[data-testid="device-location"] span')
-        location = await location_el.inner_text() if location_el else "Unknown Location"
+    return await page.evaluate("""() => {
+        const cards = document.querySelectorAll('[data-testid^="device-details-"]');
+        return Array.from(cards).map((card, i) => {
+            const isCurrent = card.querySelector('[data-testid="current-device-label"]') !== null;
+            const typeEl = card.querySelector('[data-testid="device-type"] span');
+            const locEl = card.querySelector('[data-testid="device-location"] span');
+            const loggedNow = card.querySelector('[data-testid="profile-logged-in-now"]');
+            const dateEl = card.querySelector('[data-testid="device-profile-date"]');
 
-        logged_now = await card.query_selector('[data-testid="profile-logged-in-now"]')
-        date_el = await card.query_selector('[data-testid="device-profile-date"]')
+            let timeInfo = "Unknown";
+            if (loggedNow) timeInfo = "logged in now";
+            else if (dateEl) timeInfo = dateEl.innerText.trim();
 
-        if logged_now:
-            time_info = "logged in now"
-        elif date_el:
-            time_info = await date_el.inner_text()
-        else:
-            time_info = "Unknown"
-
-        devices_data.append({
-            "index": idx,
-            "is_current": is_current,
-            "type": device_type,
-            "location": location,
-            "time": time_info
-        })
-    return devices_data
+            return {
+                index: i + 1,
+                is_current: isCurrent,
+                type: typeEl ? typeEl.innerText.trim() : "Unknown Device",
+                location: locEl ? locEl.innerText.trim() : "Unknown Location",
+                time: timeInfo
+            };
+        });
+    }""")
 
 
 async def handle_otp_if_required(page, email: str, progress_cb=None) -> bool:
     """Handling otomatis jika Disney+ meminta OTP setelah klik Log Out"""
     otp_container_selector = '[data-testid="otp-container"]'
     try:
-        if await page.is_visible(otp_container_selector, timeout=4000):
+        if await page.locator(otp_container_selector).is_visible(timeout=2500):
             if progress_cb:
                 await progress_cb("📩 Disney meminta verifikasi OTP email...")
 
@@ -164,17 +195,13 @@ async def handle_otp_if_required(page, email: str, progress_cb=None) -> bool:
             if progress_cb:
                 await progress_cb(f"🔑 Mengisi OTP ({otp_code})...")
 
-            # Mengisi 6 input digit
             for i in range(6):
-                digit_input = f'[data-testid="digit-{i}"]'
-                await page.fill(digit_input, otp_code[i])
-                await asyncio.sleep(0.05)
+                await page.locator(f'[data-testid="digit-{i}"]').fill(otp_code[i])
 
-            # Klik continue
-            continue_btn = 'button[data-testid="continue-btn"]'
-            if await page.is_visible(continue_btn):
-                await page.click(continue_btn, force=True)
-                await page.wait_for_timeout(3000)
+            continue_btn = page.locator('button[data-testid="continue-btn"]')
+            if await continue_btn.is_visible():
+                await continue_btn.click(force=True)
+                await page.locator(otp_container_selector).wait_for(state="hidden", timeout=8000)
 
             return True
     except Exception:
@@ -204,7 +231,12 @@ async def handle_input_lookup_kick(message: types.Message, state: FSMContext):
     await close_session(chat_id)
 
     logs = []
-    status_msg = await message.answer("```\n🚀 Memulai...\n```", parse_mode="Markdown")
+    if BROWSER_SEMAPHORE.locked():
+        logs.append("⏳ Server sedang memproses antrean lain, harap tunggu...")
+    else:
+        logs.append("🚀 Memulai...")
+
+    status_msg = await message.answer(render_code_block(logs), parse_mode="Markdown")
 
     async def append_progress(step_text: str):
         logs.append(step_text)
@@ -213,84 +245,104 @@ async def handle_input_lookup_kick(message: types.Message, state: FSMContext):
         except Exception:
             pass
 
-    try:
-        pw = await async_playwright().start()
-        browser = await pw.chromium.launch(
-            headless=False,
-            channel="chrome",
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--window-size=1366,768",
-            ]
-        )
-        context = await browser.new_context(
-            locale="id-ID",
-            timezone_id="Asia/Jakarta",
-            viewport={"width": 1366, "height": 768}
-        )
-        page = await context.new_page()
+    async with BROWSER_SEMAPHORE:
+        try:
+            pw = await async_playwright().start()
+            browser = await pw.chromium.launch(
+                headless=HEADLESS_MODE,
+                channel="chrome",
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-background-timer-throttling",
+                    "--disable-renderer-backgrounding",
+                    "--disable-sync",
+                    "--metrics-recording-only",
+                    "--no-first-run",
+                    "--mute-audio",
+                    "--window-size=1280,720",
+                ]
+            )
+            context = await browser.new_context(
+                locale="id-ID",
+                timezone_id="Asia/Jakarta",
+                viewport={"width": 1280, "height": 720}
+            )
+            await context.route("**/*", block_heavy_resources)
+            page = await context.new_page()
 
-        ACTIVE_BROWSER_SESSIONS[chat_id] = {
-            "pw": pw,
-            "browser": browser,
-            "context": context,
-            "page": page,
-            "email": email,
-            "password": password
-        }
-        tg_user_info = {
-            "id": message.from_user.id,
-            "username": message.from_user.username,
-            "full_name": message.from_user.full_name
-        }
-        login_res = await login_disney(page, context, email, password, progress_cb=append_progress, is_chpass = False, telegram_user=tg_user_info)
-        if login_res["status"] != "success":
-            logs.append(f"❌ Gagal: {login_res.get('message')}")
+            ACTIVE_BROWSER_SESSIONS[chat_id] = {
+                "pw": pw,
+                "browser": browser,
+                "context": context,
+                "page": page,
+                "email": email,
+                "password": password
+            }
+            schedule_session_timeout(chat_id)
+
+            tg_user_info = {
+                "id": message.from_user.id,
+                "username": message.from_user.username,
+                "full_name": message.from_user.full_name
+            }
+            login_res = await login_disney(
+                page, context, email, password,
+                progress_cb=append_progress,
+                is_chpass=False,
+                telegram_user=tg_user_info
+            )
+            if login_res["status"] != "success":
+                logs.append(f"❌ Gagal: {login_res.get('message')}")
+                await status_msg.edit_text(
+                    render_code_block(logs), 
+                    parse_mode="Markdown",
+                    reply_markup=get_main_menu_button()
+                )
+                await log_activity(chat_id, "LOOKUP_DEVICES", email, "FAILED", login_res.get('message'))
+                await close_session(chat_id)
+                return
+
+            # Lewati layar pilih profil jika muncul (tunggu maksimal 2.5 detik saja)
+            profile_selector = '[data-testid="profile-item"], .profile-avatar, [data-testid="profile-avatar"], button[aria-label*="Profile"]'
+            try:
+                profile_elem = page.locator(profile_selector).first
+                if await profile_elem.is_visible(timeout=2500):
+                    await profile_elem.click(force=True)
+                    await page.wait_for_timeout(1200)
+            except Exception:
+                pass
+
+            await append_progress("📱 Membuka daftar perangkat...")
+            await page.goto("https://www.disneyplus.com/en-gb/identity/manage-devices", wait_until="domcontentloaded", timeout=30000)
+
+            # Langsung tunggu selector device tanpa hardcode wait_for_timeout(3000)
+            devices = await fetch_devices_from_page(page)
+            if chat_id in ACTIVE_BROWSER_SESSIONS:
+                ACTIVE_BROWSER_SESSIONS[chat_id]["devices"] = devices
+                schedule_session_timeout(chat_id)  # Reset timer 3 menit saat daftar tampil
+
+            await append_progress(f"📋 Ditemukan {len(devices)} perangkat.")
+            await state.update_data(email=email, password=password, selected_indices=set(), logs=logs)
+
+            device_text, reply_markup = build_device_view(devices, set())
+            full_message = f"{render_code_block(logs)}\n\n{device_text}"
+
+            await status_msg.edit_text(full_message, parse_mode="Markdown", reply_markup=reply_markup)
+
+        except Exception as e:
+            logs.append(f"❌ Gagal: {str(e)}")
             await status_msg.edit_text(
                 render_code_block(logs), 
                 parse_mode="Markdown",
                 reply_markup=get_main_menu_button()
             )
-            await log_activity(chat_id, "LOOKUP_DEVICES", email, "FAILED", login_res.get('message'))
             await close_session(chat_id)
-            return
-
-
-        profile_selector = '[data-testid="profile-item"], .profile-avatar, [data-testid="profile-avatar"], button[aria-label*="Profile"]'
-        try:
-            profile_elem = page.locator(profile_selector).first
-            if await profile_elem.is_visible(timeout=5000):
-                await profile_elem.click(force=True)
-                await page.wait_for_timeout(3000)
-        except Exception:
-            pass
-
-        await append_progress("📱 Membuka daftar perangkat...")
-        await page.goto("https://www.disneyplus.com/en-gb/identity/manage-devices", wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(3000)
-
-        devices = await fetch_devices_from_page(page)
-        ACTIVE_BROWSER_SESSIONS[chat_id]["devices"] = devices
-
-        await append_progress(f"📋 Ditemukan {len(devices)} perangkat.")
-
-        await state.update_data(email=email, password=password, selected_indices=set(), logs=logs)
-
-        device_text, reply_markup = build_device_view(devices, set())
-        full_message = f"{render_code_block(logs)}\n\n{device_text}"
-
-        await status_msg.edit_text(full_message, parse_mode="Markdown", reply_markup=reply_markup)
-
-    except Exception as e:
-        logs.append(f"❌ Gagal: {str(e)}")
-        await status_msg.edit_text(
-            render_code_block(logs), 
-            parse_mode="Markdown",
-            reply_markup=get_main_menu_button()
-        )
-        await close_session(chat_id)
 
 
 # =========================================================================
@@ -311,6 +363,8 @@ async def handle_toggle_device(callback: types.CallbackQuery, state: FSMContext)
             reply_markup=get_main_menu_button()
         )
         return
+
+    schedule_session_timeout(chat_id)  # Perpanjang masa aktif sesi setiap user klik tombol
 
     data = await state.get_data()
     selected_indices = set(data.get("selected_indices", []))
@@ -353,11 +407,12 @@ async def handle_execute_kick(callback: types.CallbackQuery, state: FSMContext):
         )
         return
 
+    schedule_session_timeout(chat_id)
+
     data = await state.get_data()
     logs = data.get("logs", [])
     action_type = callback.data
 
-    # LOGIKA KICK ALL: Pilih/centang semua perangkat (kecuali current device) lalu perbarui tampilan UI
     if action_type == "action_kick_all":
         all_non_current_indices = {d["index"] for d in sess["devices"] if not d["is_current"]}
         await state.update_data(selected_indices=all_non_current_indices)
@@ -371,19 +426,17 @@ async def handle_execute_kick(callback: types.CallbackQuery, state: FSMContext):
             pass
         return
 
-    # LOGIKA KICK SELECTED: Menghapus satu per satu perangkat yang sudah dicentang
     page = sess["page"]
     email = sess["email"]
     initial_devices = sess["devices"]
     selected_indices = list(data.get("selected_indices", []))
     kicked_list = []
 
-    # Fungsi penyesuaian agar teks progress mengupdate baris terakhir (tidak nambah sebaris-sebaris)
     async def update_kick_progress(step_text: str, is_new: bool = False):
         if is_new or not logs:
             logs.append(step_text)
         else:
-            logs[-1] = step_text  # Ubah baris terakhir secara dinamis
+            logs[-1] = step_text
             
         try:
             await callback.message.edit_text(render_code_block(logs), parse_mode="Markdown")
@@ -395,44 +448,42 @@ async def handle_execute_kick(callback: types.CallbackQuery, state: FSMContext):
         total_targets = len(sorted_targets)
 
         for i, target_idx in enumerate(sorted_targets, 1):
-            # Baris pertama buat progres baru (is_new=True), selanjutnya menimpa baris tersebut
             await update_kick_progress(f"⏳ Mengeluarkan perangkat... ({i}/{total_targets})", is_new=(i == 1))
 
             dev_info = next((d for d in initial_devices if d["index"] == target_idx), None)
-            current_cards = await page.query_selector_all('[data-testid^="device-details-"]')
             
-            matched_card = None
-            if dev_info:
-                for card in current_cards:
-                    type_el = await card.query_selector('[data-testid="device-type"] span')
-                    loc_el = await card.query_selector('[data-testid="device-location"] span')
-                    
-                    card_type = await type_el.inner_text() if type_el else ""
-                    card_loc = await loc_el.inner_text() if loc_el else ""
+            # Cari index kartu yang cocok langsung via JS agar tidak bolak-balik IPC
+            matched_dom_idx = await page.evaluate("""(target) => {
+                const cards = Array.from(document.querySelectorAll('[data-testid^="device-details-"]'));
+                if (target.type && target.location) {
+                    const idx = cards.findIndex(c => {
+                        const t = c.querySelector('[data-testid="device-type"] span')?.innerText.trim() || "";
+                        const l = c.querySelector('[data-testid="device-location"] span')?.innerText.trim() || "";
+                        return t === target.type && l === target.location;
+                    });
+                    if (idx !== -1) return idx;
+                }
+                return target.fallbackIdx < cards.length ? target.fallbackIdx : -1;
+            }""", {
+                "type": dev_info["type"] if dev_info else "",
+                "location": dev_info["location"] if dev_info else "",
+                "fallbackIdx": target_idx - 1
+            })
 
-                    if card_type == dev_info["type"] and card_loc == dev_info["location"]:
-                        matched_card = card
-                        break
-
-            if not matched_card and (target_idx - 1) < len(current_cards):
-                matched_card = current_cards[target_idx - 1]
-
-            if matched_card:
-                remove_btn = await matched_card.query_selector('[data-testid="remove-btn"]')
-                if remove_btn:
+            if matched_dom_idx != -1:
+                remove_btn = page.locator('[data-testid^="device-details-"]').nth(matched_dom_idx).locator('[data-testid="remove-btn"]')
+                if await remove_btn.count() > 0:
                     await remove_btn.click(force=True)
-                    await page.wait_for_timeout(1500)
 
-                    # Klik Modal Log Out berdasarkan selector persis: data-testid="modal-primary-button"
-                    confirm_btn = 'button[data-testid="modal-primary-button"]'
+                    # Tunggu modal muncul & langsung klik konfirmasi tanpa jeda kaku
+                    confirm_btn = page.locator('button[data-testid="modal-primary-button"]')
                     try:
-                        if await page.is_visible(confirm_btn, timeout=4000):
-                            await page.click(confirm_btn, force=True)
-                            await page.wait_for_timeout(2000)
+                        await confirm_btn.wait_for(state="visible", timeout=3500)
+                        await confirm_btn.click(force=True)
+                        await confirm_btn.wait_for(state="hidden", timeout=4000)
                     except Exception:
                         pass
 
-                    # Cek apakah setelah modal Log Out Disney meminta verifikasi OTP
                     await handle_otp_if_required(page, email, update_kick_progress)
 
                     if dev_info:
@@ -440,11 +491,9 @@ async def handle_execute_kick(callback: types.CallbackQuery, state: FSMContext):
 
         await update_kick_progress("✅ Selesai!")
 
-        # Ambil kondisi perangkat tersisa setelah proses selesai
-        await page.wait_for_timeout(2000)
+        await page.wait_for_timeout(800)
         remaining_devices = await fetch_devices_from_page(page)
 
-        # SUSUN LAPORAN AKHIR
         report = "Selesai (Kick Device)\n\n"
         report += f" Email: {sess['email']}\n"
         report += f" Password: {sess['password']}\n"
@@ -485,6 +534,7 @@ async def handle_execute_kick(callback: types.CallbackQuery, state: FSMContext):
     finally:
         await close_session(chat_id)
         await state.clear()
+
 
 # =========================================================================
 # 4. CANCEL & IGNORING

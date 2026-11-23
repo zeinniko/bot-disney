@@ -1,3 +1,4 @@
+import html
 import secrets
 import string
 from aiogram import Router, types
@@ -79,8 +80,8 @@ async def execute_password_change_process(
         if not is_process_active(chat_id):
             raise Exception("Proses dihentikan oleh pengguna.")
         executed_steps.append(step_text)
-        steps_joined = "\n".join(executed_steps)
-        report_text = f"<pre>{steps_joined}</pre>"        
+        steps_joined = html.escape("\n".join(executed_steps[-12:]))
+        report_text = f"<pre>{steps_joined}</pre>"
         try:
             await status_msg.edit_text(
                 text=report_text,
@@ -99,11 +100,14 @@ async def execute_password_change_process(
         }
         
         if is_signout_all:
-            res = await change_password_and_kick_all_mydisney(
-                email=email,
-                new_password=password_target,
-                progress_cb=update_status,
-                telegram_user=tg_user_info
+            res = await asyncio.wait_for(
+                change_password_and_kick_all_mydisney(
+                    email=email,
+                    new_password=password_target,
+                    progress_cb=update_status,
+                    telegram_user=tg_user_info
+                ),
+                timeout=180
             )
             action_log = "CHPASS_SIGNOUT"
         else:
@@ -135,10 +139,11 @@ async def execute_password_change_process(
             )
         else:
             await log_activity(message.from_user.id, action_log, email, "FAILED", res.get("message"))
+            safe_err = html.escape(str(res.get('message', 'Terjadi kesalahan')))
             fail_text = (
                 f"❌ <b>Gagal ({action_title})</b>\n"
-                f"Email: <code>{email}</code>\n"
-                f"Error: <code>{res.get('message', 'Terjadi kesalahan')}</code>"
+                f"Email: <code>{html.escape(email)}</code>\n"
+                f"Error: <code>{safe_err}</code>"
             )
             await status_msg.edit_text(
                 text=fail_text,
@@ -151,10 +156,11 @@ async def execute_password_change_process(
         action_log = "CHPASS_SIGNOUT" if is_signout_all else "CHANGE_PASSWORD"
         await log_activity(message.from_user.id, action_log, email, "CANCELLED/FAILED", error_reason)
         
+        safe_reason = html.escape(error_reason)
         fail_text = (
             f"❌ <b>Proses Terhenti / Gagal</b>\n"
-            f"Email: <code>{email}</code>\n"
-            f"Keterangan: <code>{error_reason}</code>"
+            f"Email: <code>{html.escape(email)}</code>\n"
+            f"Keterangan: <code>{safe_reason}</code>"
         )
         try:
             await status_msg.edit_text(

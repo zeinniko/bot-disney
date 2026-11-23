@@ -14,6 +14,19 @@ password_selector = 'input[data-testid="password"], input[type="password"], #pas
 submit_btn = 'button[data-testid="id-flow-submit"], #id-flow, button[type="submit"]'
 redeem_btn = 'button[data-testid="redeem-otp"], button[type="submit"]'
 
+BROWSER_SEMAPHORE = asyncio.Semaphore(2)
+
+async def block_heavy_resources(route):
+    if route.request.resource_type in ["image", "media", "font"]:
+        await route.abort()
+    elif any(domain in route.request.url for domain in [
+        "google-analytics.com", "googletagmanager.com", "doubleclick.net",
+        "facebook.net", "bam.nr-data.net", "sentry.io", "conviva.com"
+    ]):
+        await route.abort()
+    else:
+        await route.continue_()
+        
 async def get_element(page, selector: str, timeout: int = 20000):
     end_time = asyncio.get_event_loop().time() + (timeout / 1000)
     while asyncio.get_event_loop().time() < end_time:
@@ -71,26 +84,17 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
     if progress_cb:
         await progress_cb("🚀 Memulai browser...")
     await page.goto("https://www.disneyplus.com/en-gb/identity/login", wait_until="domcontentloaded")
-    await page.wait_for_timeout(6000)
     
     if progress_cb:
         await progress_cb("🔵 Login ke Disney+...")
-
-    if progress_cb:
         await progress_cb("📧 Mengisi email…")
     
     email_selector = 'input[data-testid="lookupValue"], #lookupValue, input[name="lookupValue"]'
-    try:
-        await page.wait_for_selector(email_selector, state="attached", timeout=35000)
-        
-        email_input = page.locator(email_selector).first
-        await email_input.click(force=True)
-        await email_input.fill(email)
-        
-    except Exception as e:
-        pass
-
-    await page.fill(email_selector, email)
+    await page.wait_for_selector(email_selector, state="visible", timeout=35000)
+    email_input = page.locator(email_selector).first
+    await email_input.click(force=True)
+    await email_input.fill(email)
+    
     
     submit_btn = 'button[data-testid="id-flow-submit"], #id-flow'
     await page.click(submit_btn)
@@ -287,12 +291,7 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
         return {"status": "error", "message": f"Gagal melewati layar profil (URL: {page.url}): {str(e)}"}
 
 async def login_mydisney(page, target_email: str, progress_cb: Callable[[str], Awaitable[None]] = None, is_chpass = False, telegram_user: Optional[Dict] = None):
-    # 1. Membuka halaman utama MyDisney
-    
-    await progress_cb("🚀 Memulai browser...")
-    await page.goto("https://my.disney.com/", wait_until="domcontentloaded", timeout=30000)
-
-    # 2. Klik tombol 'Masuk'
+    await page.goto("https://my.disney.com/", wait_until="domcontentloaded")
     btn_login = page.locator("#sign_in")
     await btn_login.wait_for(state="attached", timeout=20000)
     await btn_login.click()
@@ -450,13 +449,23 @@ async def change_password_mydisney(
     try:
         pw = await async_playwright().start()
         browser = await pw.chromium.launch(
-            headless=False,
+            headless=HEADLESS_MODE,
             channel="chrome",
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
-                "--window-size=1366,768",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--no-first-run",
+                "--mute-audio",
+                "--window-size=1280,720",
             ]
         )
         context = await browser.new_context(
@@ -464,6 +473,7 @@ async def change_password_mydisney(
             timezone_id="Asia/Jakarta",
             viewport={"width": 1366, "height": 768}
         )
+        await context.route("**/*", block_heavy_resources)
         page = await context.new_page()
         login_res = await login_mydisney(
             page,
@@ -757,11 +767,11 @@ async def change_password_mydisney(
             # Fallback terakhir tekan Enter jika tombol tidak terdeteksi
             await page.keyboard.press("Enter")
             
-        await page.wait_for_timeout(4000)
+        await page.wait_for_timeout(2000)
         try:
             await page.wait_for_load_state(
-                "networkidle",
-                timeout=10000
+                "domcontentloaded",
+                timeout=5000
             )
         except Exception:
             pass
@@ -823,6 +833,7 @@ async def change_password_mydisney(
         if keep_open:
             res.update({
                 "page": page,
+                "context": context,
                 "browser": browser,
                 "playwright": pw
             })
@@ -882,9 +893,9 @@ async def change_password_and_kick_all_mydisney(
         return chpass_res
 
     page = chpass_res.get("page")
+    context = chpass_res.get("context")
     browser = chpass_res.get("browser")
     playwright = chpass_res.get("playwright")
-
     try:
         # 2. Panggil process_kick_all_in_mydisney dengan argumen 'email'
         kick_success = await process_kick_all_in_mydisney(
@@ -905,14 +916,12 @@ async def change_password_and_kick_all_mydisney(
         return {"status": "failed", "message": f"Password berhasil diubah, tetapi Kick All gagal: {str(e)}"}
 
     finally:
-        # Tutup browser & playwright resource setelah seluruh rangkaian alur selesai
-        try:
-            if browser:
-                await browser.close()
-            if playwright:
-                await playwright.stop()
-        except Exception:
-            pass
+        for obj, method in [(page, "close"), (context, "close"), (browser, "close"), (playwright, "stop")]:
+            if obj:
+                try:
+                    await getattr(obj, method)()
+                except Exception:
+                    pass
 
 async def process_kick_all_in_mydisney(popup_page, email: str, progress_cb=None, telegram_user: Optional[Dict] = None) -> bool:
     """Mengolah alur Kick All / Logout Everywhere di MyDisney"""
@@ -1037,7 +1046,7 @@ async def process_kick_all_in_mydisney(popup_page, email: str, progress_cb=None,
                 break
             await asyncio.sleep(0.5)
 
-# 6. PENANGANAN INPUT OTP KICK ALL
+        # 6. PENANGANAN INPUT OTP KICK ALL
         await progress("📩 Menunggu kolom kode OTP verifikasi Kick All...")
         otp_input_selector = '#otp-code-input-otpCode-0'
         
@@ -1121,7 +1130,7 @@ async def process_kick_all_in_mydisney(popup_page, email: str, progress_cb=None,
             """)
 
             if not submitted:
-                await target_frame.keyboard.press("Enter")
+                await popup_page.keyboard.press("Enter")
 
             # Beri jeda agar transisi verifikasi selesai dan modal tertutup sempurna
             await popup_page.wait_for_timeout(4000)

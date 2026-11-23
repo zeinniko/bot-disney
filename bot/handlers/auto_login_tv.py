@@ -4,6 +4,7 @@ from typing import Callable, Awaitable, Optional, Dict
 from aiogram import Router, types
 from aiogram.fsm.context import FSMContext
 from playwright.async_api import async_playwright
+from config.settings import HEADLESS_MODE
 
 from bot.states import MenuState
 from bot.keyboards import get_main_menu_button
@@ -13,6 +14,7 @@ router = Router()
 logger = logging.getLogger(__name__)
 
 ACTIVE_BROWSER_SESSIONS: dict[int, dict] = {}
+BROWSER_SEMAPHORE = asyncio.Semaphore(2)  # <--- Maksimal 2 browser jalan bersamaan di VPS
 
 # Selector halaman Kode TV (/identity/begin)
 TV_OTP_SELECTOR = 'input[name="otp"], input[aria-label="Enter the passcode here"], [data-testid="passcode-cells"] input'
@@ -39,17 +41,35 @@ def render_code_block(log_list: list) -> str:
     return f"```\n{content}\n```"
 
 
+async def block_heavy_resources(route):
+    url = route.request.url
+    # Jangan pernah blokir resource dari domain inti Disney / BAMGrid
+    if any(core in url for core in ["disneyplus.com", "disneyaccount.com", "bamgrid.com", "disney.com"]):
+        await route.continue_()
+        return
+
+    if route.request.resource_type in ["media", "font"]:
+        await route.abort()
+    elif any(domain in url for domain in [
+        "google-analytics.com", "googletagmanager.com", "doubleclick.net",
+        "facebook.net", "bam.nr-data.net", "sentry.io", "conviva.com"
+    ]):
+        await route.abort()
+    else:
+        await route.continue_()
+
+
 async def close_session(chat_id: int):
-    sess = ACTIVE_BROWSER_SESSIONS.get(chat_id)
-    if sess:
-        try:
-            await sess["page"].close()
-            await sess["context"].close()
-            await sess["browser"].close()
-            await sess["pw"].stop()
-        except Exception:
-            pass
-        del ACTIVE_BROWSER_SESSIONS[chat_id]
+    sess = ACTIVE_BROWSER_SESSIONS.pop(chat_id, None)
+    if not sess:
+        return
+    for key, method in [("page", "close"), ("context", "close"), ("browser", "close"), ("pw", "stop")]:
+        obj = sess.get(key)
+        if obj:
+            try:
+                await getattr(obj, method)()
+            except Exception:
+                pass
 
 
 async def get_element(page, selector: str, timeout: int = 20000, allow_attached: bool = False):
@@ -84,7 +104,7 @@ async def process_tv_login(page, email: str, password: str, tv_code: str, progre
 
         await page.goto(
             "https://www.disneyplus.com/id-id/identity/begin",
-            wait_until="networkidle",
+            wait_until="domcontentloaded",  # <--- Diubah dari networkidle agar tidak berat/lama
             timeout=45000
         )
         await page.wait_for_timeout(1500)
@@ -94,7 +114,7 @@ async def process_tv_login(page, email: str, password: str, tv_code: str, progre
                 start_btn = page.locator('a[href*="identity/begin"], button:has-text("Mulai"), button:has-text("Continue")').first
                 if await start_btn.is_visible(timeout=3000):
                     await start_btn.click()
-                    await page.wait_for_load_state("networkidle", timeout=20000)
+                    await page.wait_for_load_state("domcontentloaded", timeout=20000)
             except Exception:
                 await page.goto("https://www.disneyplus.com/id-id/identity/begin", wait_until="domcontentloaded", timeout=30000)
 
@@ -181,7 +201,6 @@ async def process_tv_login(page, email: str, password: str, tv_code: str, progre
             await pass_btn_elem.click()
             await page.wait_for_timeout(2000)
         except Exception:
-            # Langsung masuk ke form input password tanpa layar pilihan metode
             pass
 
         # 6. Input Password & Klik Continue/Submit
@@ -203,14 +222,18 @@ async def process_tv_login(page, email: str, password: str, tv_code: str, progre
         if progress_cb:
             await progress_cb("⏳ Menyimpan sesi & menghubungkan perangkat TV...")
 
-        # Tunggu aktif hingga proses login & penyimpanan sesi TV selesai (maksimal 35 detik)
-        end_wait = asyncio.get_event_loop().time() + 35
+        # Tunggu aktif hingga proses login & penyimpanan sesi TV selesai (maksimal 45 detik)
+        end_wait = asyncio.get_event_loop().time() + 45
+        loading_start = None
+        reloaded_loading = False
         connected = False
+        last_url = ""
+        last_snippet = ""
 
         while asyncio.get_event_loop().time() < end_wait:
-            # 1. Cek jika password salah (hanya selector error spesifik, bukan aria-live loading)
+            # 1. Cek error dari UI
             try:
-                err_locator = pass_frame.locator('.invalid-feedback, [data-testid="error-message"]').first
+                err_locator = page.locator('.invalid-feedback, [data-testid="error-message"], [aria-live="assertive"]').first
                 if await err_locator.is_visible():
                     err_text = (await err_locator.inner_text()).strip()
                     if err_text and err_text.lower() not in ("loading", "memuat", "loading..."):
@@ -218,37 +241,67 @@ async def process_tv_login(page, email: str, password: str, tv_code: str, progre
             except Exception:
                 pass
 
-            # 2. Cek apakah form login/password sudah hilang dan halaman konfirmasi/sukses TV muncul
+            # 2. Jika muncul layar Pilih Profil setelah login TV, klik profil pertama otomatis
             try:
-                pass_still_present = await pass_frame.locator(PASSWORD_SELECTOR).count() > 0
-                current_url = page.url.lower()
+                profile_btn = page.locator('[data-testid="profile-avatar"], [data-testid*="profile-item"]').first
+                if await profile_btn.is_visible():
+                    await profile_btn.click()
+                    await page.wait_for_timeout(2000)
+            except Exception:
+                pass
+
+            # 3. Cek URL & teks halaman
+            try:
+                last_url = page.url.lower()
+                pass_visible = await page.locator(PASSWORD_SELECTOR).first.is_visible()
                 body_text = (await page.locator("body").inner_text()).lower()
+                last_snippet = " ".join(body_text.split())[:120]
+
+                # Jika tersangkut di /identity/loading lebih dari 18 detik, reload sekali untuk memicu redirect sesi
+                if "/identity/loading" in last_url:
+                    if loading_start is None:
+                        loading_start = asyncio.get_event_loop().time()
+                    elif (asyncio.get_event_loop().time() - loading_start) > 18 and not reloaded_loading:
+                        reloaded_loading = True
+                        await page.reload(wait_until="domcontentloaded")
+                        await asyncio.sleep(2.0)
+                        continue
 
                 success_keywords = [
                     "mulai menonton",
+                    "tonton sekarang",
                     "start streaming",
+                    "watch now",
                     "all set",
+                    "you're all set",
                     "berhasil",
                     "terhubung",
                     "connected",
                     "siap digunakan",
+                    "siap ditonton",
                     "ready to stream",
+                    "perangkat anda",
+                    "your device",
+                    "enjoy watching",
+                    "selamat menonton",
                 ]
                 has_success_text = any(kw in body_text for kw in success_keywords)
-                redirected_done = any(path in current_url for path in ["/select-profile", "/home", "/begin/success"])
+                redirected_done = any(
+                    path in last_url
+                    for path in ["/select-profile", "/home", "/begin/success", "/identity/connect", "/watch"]
+                )
 
-                if not pass_still_present and (has_success_text or redirected_done):
+                if not pass_visible and (has_success_text or redirected_done):
                     connected = True
                     break
             except Exception:
                 pass
 
             await asyncio.sleep(1.0)
-
         if not connected:
             return {
                 "status": "error",
-                "message": "Timeout menunggu konfirmasi penyimpanan sesi TV"
+                "message": f"Timeout konfirmasi TV | URL: {last_url} | Teks: {last_snippet}"
             }
 
         # Beri jeda 3 detik setelah halaman sukses tampil agar request penyimpanan sesi di background tuntas
@@ -296,7 +349,13 @@ async def handle_input_auto_login_tv(message: types.Message, state: FSMContext):
     await close_session(chat_id)
 
     logs = []
-    status_msg = await message.answer("```\n🚀 Memulai Proses Auto Login TV...\n```", parse_mode="Markdown")
+    # <--- Beri info antrean jika sudah ada 2 proses yang sedang berjalan
+    if BROWSER_SEMAPHORE.locked():
+        logs.append("⏳ Server sedang memproses antrean lain, harap tunggu...")
+    else:
+        logs.append("🚀 Memulai Proses Auto Login TV...")
+
+    status_msg = await message.answer(render_code_block(logs), parse_mode="Markdown")
 
     async def append_progress(step_text: str):
         logs.append(step_text)
@@ -305,58 +364,69 @@ async def handle_input_auto_login_tv(message: types.Message, state: FSMContext):
         except Exception:
             pass
 
-    try:
-        pw = await async_playwright().start()
-        browser = await pw.chromium.launch(
-            headless=False,
-            channel="chrome",
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-infobars",
-                "--window-size=1366,768",
-            ],
-            ignore_default_args=["--enable-automation"]
-        )
-        context = await browser.new_context(
-            locale="id-ID",
-            timezone_id="Asia/Jakarta",
-            viewport={"width": 1366, "height": 768},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
-        await context.add_init_script(STEALTH_INIT_SCRIPT)
-        page = await context.new_page()
-
-        ACTIVE_BROWSER_SESSIONS[chat_id] = {
-            "pw": pw,
-            "browser": browser,
-            "context": context,
-            "page": page
-        }
-
-        result = await process_tv_login(page, email, password, clean_tv_code, progress_cb=append_progress)
-
-        if result["status"] == "success":
-            await append_progress("🎉 Proses Selesai!")
-            report = (
-                " Selesai (Auto Login TV)\n\n"
-                f" Email: {email}\n"
-                f" Kode Akses: {access_code.upper()}\n"
-                f" Kode TV: {clean_tv_code}\n"
-                f" Status: BERHASIL TERHUBUNG"
+    # <--- Seluruh proses buka browser dibungkus BROWSER_SEMAPHORE
+    async with BROWSER_SEMAPHORE:
+        try:
+            pw = await async_playwright().start()
+            browser = await pw.chromium.launch(
+                headless=HEADLESS_MODE,
+                channel="chrome",
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-software-rasterizer",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-background-timer-throttling",
+                    "--disable-renderer-backgrounding",
+                    "--disable-sync",
+                    "--metrics-recording-only",
+                    "--no-first-run",
+                    "--mute-audio",
+                    "--window-size=1280,720",
+                ]
             )
-            await message.answer(f"```\n{report}\n```", parse_mode="Markdown", reply_markup=get_main_menu_button())
-            await log_activity(chat_id, "AUTO_LOGIN_TV", clean_tv_code, "SUCCESS", f"Email: {email} | Access: {access_code} | TV: {clean_tv_code}")
-        else:
-            await append_progress(f"❌ {result['message']}")
-            await status_msg.edit_text(render_code_block(logs), parse_mode="Markdown", reply_markup=get_main_menu_button())
-            await log_activity(chat_id, "AUTO_LOGIN_TV", clean_tv_code, "FAILED", result['message'])
+            context = await browser.new_context(
+                locale="id-ID",
+                timezone_id="Asia/Jakarta",
+                viewport={"width": 1280, "height": 720}
+            )
+            await context.add_init_script(STEALTH_INIT_SCRIPT)  # <--- Pasang stealth script
+            await context.route("**/*", block_heavy_resources)   # <--- Aktifkan pemblokiran aset berat
 
-    except Exception as e:
-        logs.append(f"❌ Gagal: {str(e)}")
-        await status_msg.edit_text(render_code_block(logs), parse_mode="Markdown", reply_markup=get_main_menu_button())
-        await log_activity(chat_id, "AUTO_LOGIN_TV", clean_tv_code, "FAILED", str(e))
-    finally:
-        await close_session(chat_id)
-        await state.clear()
+            page = await context.new_page()
+
+            ACTIVE_BROWSER_SESSIONS[chat_id] = {
+                "pw": pw,
+                "browser": browser,
+                "context": context,
+                "page": page
+            }
+
+            result = await process_tv_login(page, email, password, clean_tv_code, progress_cb=append_progress)
+
+            if result["status"] == "success":
+                await append_progress("🎉 Proses Selesai!")
+                report = (
+                    " Selesai (Auto Login TV)\n\n"
+                    f" Email: {email}\n"
+                    f" Kode Akses: {access_code.upper()}\n"
+                    f" Kode TV: {clean_tv_code}\n"
+                    f" Status: BERHASIL TERHUBUNG"
+                )
+                await message.answer(f"```\n{report}\n```", parse_mode="Markdown", reply_markup=get_main_menu_button())
+                await log_activity(chat_id, "AUTO_LOGIN_TV", clean_tv_code, "SUCCESS", f"Email: {email} | Access: {access_code} | TV: {clean_tv_code}")
+            else:
+                await append_progress(f"❌ {result['message']}")
+                await status_msg.edit_text(render_code_block(logs), parse_mode="Markdown", reply_markup=get_main_menu_button())
+                await log_activity(chat_id, "AUTO_LOGIN_TV", clean_tv_code, "FAILED", result['message'])
+
+        except Exception as e:
+            logs.append(f"❌ Gagal: {str(e)}")
+            await status_msg.edit_text(render_code_block(logs), parse_mode="Markdown", reply_markup=get_main_menu_button())
+            await log_activity(chat_id, "AUTO_LOGIN_TV", clean_tv_code, "FAILED", str(e))
+        finally:
+            await close_session(chat_id)
+            await state.clear()
