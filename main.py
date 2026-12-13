@@ -17,7 +17,8 @@ from aiogram.methods.base import TelegramType
 from aiogram.types import ErrorEvent
 from aiohttp import ClientSession, ClientTimeout, TCPConnector
 
-from bot.handlers import admin, auto_login_tv, chpass, common, lookup_kick
+# Ubah baris import handler di bagian atas main.py menjadi:
+from bot.handlers import admin, auto_login_tv, chpass, common, create_profiles, lookup_kick
 from config.settings import BOT_TOKEN
 from database.db import close_db, init_db
 
@@ -159,7 +160,8 @@ async def main():
     dp.include_router(chpass.router)
     dp.include_router(lookup_kick.router)
     dp.include_router(auto_login_tv.router)
-
+    dp.include_router(create_profiles.router)
+    
     # 8. Bersihkan Webhook & Antrean Update Lama
     await bot.delete_webhook(drop_pending_updates=True)
 

@@ -17,16 +17,51 @@ redeem_btn = 'button[data-testid="redeem-otp"], button[type="submit"]'
 BROWSER_SEMAPHORE = asyncio.Semaphore(2)
 
 async def block_heavy_resources(route):
+    url = route.request.url.lower()
     if route.request.resource_type in ["image", "media", "font"]:
         await route.abort()
-    elif any(domain in route.request.url for domain in [
+    elif ".svg" in url or any(domain in url for domain in [
+        "prod-ripcut-delivery.disney-plus.net",
         "google-analytics.com", "googletagmanager.com", "doubleclick.net",
         "facebook.net", "bam.nr-data.net", "sentry.io", "conviva.com"
     ]):
         await route.abort()
     else:
         await route.continue_()
-        
+
+async def setup_media_blocker(context):
+    # 1. Blokir request gambar & file .svg di level network
+    await context.route("**/*", block_heavy_resources)
+
+    # 2. Sembunyikan seluruh elemen <img> dan <svg> dari rendering DOM
+    await context.add_init_script("""
+        const hideMediaElements = () => {
+            if (document.getElementById('__block_disney_media')) return;
+            const target = document.head || document.documentElement;
+            if (!target) return;
+
+            const style = document.createElement('style');
+            style.id = '__block_disney_media';
+            style.textContent = `
+                img, svg {
+                    display: none !important;
+                    visibility: hidden !important;
+                    opacity: 0 !important;
+                    width: 0 !important;
+                    height: 0 !important;
+                    pointer-events: none !important;
+                }
+            `;
+            target.appendChild(style);
+        };
+
+        if (document.documentElement) {
+            hideMediaElements();
+        } else {
+            document.addEventListener('DOMContentLoaded', hideMediaElements, { once: true });
+        }
+    """)
+             
 async def get_element(page, selector: str, timeout: int = 20000):
     end_time = asyncio.get_event_loop().time() + (timeout / 1000)
     while asyncio.get_event_loop().time() < end_time:
@@ -80,7 +115,8 @@ async def fill_otp_code_and_sync(page,scope, otp_code: str):
     await page.wait_for_timeout(500)
 
 
-async def login_disney(page, context, email: str, password: str, progress_cb: Callable[[str], Awaitable[None]] = None, is_chpass = False, telegram_user: Optional[Dict] = None):  
+async def login_disney(page, context, email: str, password: str, progress_cb: Callable[[str], Awaitable[None]] = None, is_chpass = False, telegram_user: Optional[Dict] = None, auto_select_profile: bool = True,):  
+    await setup_media_blocker(context)
     if progress_cb:
         await progress_cb("🚀 Memulai browser...")
     await page.goto("https://www.disneyplus.com/en-gb/identity/login", wait_until="domcontentloaded")
@@ -191,33 +227,38 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
         else:
             return {"status": "error", "message": "User not verified"}
 
-    # 4. TUNGGU REDIRECT SELESAI HINGGA LAYAR PROFIL BENAR-BENAR MUNCUL & KLIK PROFIL
+    # 4. TUNGGU REDIRECT SELESAI HINGGA LAYAR PROFIL / PIN PROFIL MUNCUL
     if progress_cb:
         await progress_cb("👤 Menunggu redirect ke halaman pemilihan profil…")
 
-    select_wrapper = page.locator('[data-testid="select-profile-wrapper"]')
-    profile_button_locator = page.locator('div[data-testid^="profile-avatar-"][role="button"]')
+    select_wrapper = page.locator('[data-testid="select-profile"], [data-testid="select-profile-wrapper"]')
+    profile_button_locator = page.locator(
+        'div[role="list"] button, div[data-testid^="profile-avatar-"][role="button"]'
+    )
+    pin_prompt_locator = page.locator('[data-testid="enter-pin-title"], [data-testid="pin-entry"]').first
 
-    # Pola teks tombol untuk melewati layar Passkey (tanpa dibatasi tag <main>)
     passkey_skip_pattern = re.compile(
         r"(not\s*now|skip|maybe\s*later|set\s*up\s*later|no\s*thanks|cancel|without\s*passkey|lain\s*kali|lewati)",
         re.IGNORECASE,
     )
 
     try:
-        # Tunggu hingga 90 detik agar seluruh rangkaian redirect SSO & Passkey selesai
         deadline = asyncio.get_running_loop().time() + 90
         profile_screen_visible = False
         passkey_clicked = False
 
         while asyncio.get_running_loop().time() < deadline:
-            # Syarat mutlak: layar "Who's watching?" dan card profil harus benar-benar tampil
-            if await select_wrapper.is_visible() and await profile_button_locator.count() > 0:
-                if await profile_button_locator.first.is_visible():
+            if await select_wrapper.is_visible():
+                has_profile_list = (
+                    await profile_button_locator.count() > 0
+                    and await profile_button_locator.first.is_visible()
+                )
+                has_direct_pin = await pin_prompt_locator.is_visible()
+
+                if has_profile_list or has_direct_pin:
                     profile_screen_visible = True
                     break
 
-            # Jika tertahan di halaman penawaran Passkey, cari & klik tombol lewati di page maupun iframe
             if "/passkey" in page.url:
                 for frame in page.frames:
                     try:
@@ -244,7 +285,7 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
 
             await page.wait_for_timeout(500)
 
-        # Jangan lanjut jika halaman profil belum benar-benar muncul
+        # 1. Validasi layar profil / PIN benar-benar tampil
         if not profile_screen_visible:
             visible_buttons = []
             try:
@@ -255,22 +296,57 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
             detail_btn = f" | Tombol terlihat: {visible_buttons}" if visible_buttons else ""
             raise TimeoutError(f"Halaman pemilihan profil belum muncul hingga batas waktu habis{detail_btn}")
 
-        # Tunggu animasi fade-appear & event binding React pada card profil selesai
-        first_profile = profile_button_locator.first
-        await first_profile.wait_for(state="visible", timeout=15000)
-        await page.wait_for_timeout(1000)
+        # 2. BERHENTI DI SINI JIKA DIPANGGIL OLEH CREATE/MANAGE PROFILE SERVICE
+        if not auto_select_profile:
+            if telegram_user and "id" in telegram_user:
+                await upsert_user(
+                    telegram_id=telegram_user["id"],
+                    username=telegram_user.get("username"),
+                    full_name=telegram_user.get("full_name"),
+                    role="customer",
+                )
+            return {"status": "success", "message": "Login berhasil (halaman profil siap)"}
 
-        if progress_cb:
-            await progress_cb("👇 Halaman profil muncul, mengklik profil utama…")
+        # 3. Jika auto_select_profile=True (login normal) & tertahan di layar PIN profil tunggal,
+        #    reset PIN via 'Forgot your PIN?' lalu masuk ke /home
+        if await pin_prompt_locator.is_visible():
+            if progress_cb:
+                await progress_cb("🔓 Profil utama terkunci PIN, membuka kunci via 'Forgot your PIN?'…")
+            forgot_link = page.locator('a[data-testid="pin-entry-forgot-pin"]').first
+            if await forgot_link.is_visible():
+                await forgot_link.click(force=True)
+                await page.wait_for_timeout(1500)
+                enter_pass = page.locator('button[data-testid="enter-password-button"]').first
+                if await enter_pass.is_visible():
+                    await enter_pass.click(force=True)
+                    await page.wait_for_timeout(1200)
+                pass_input = page.locator(password_selector).first
+                if await pass_input.is_visible():
+                    await pass_input.fill(password)
+                    sub = page.locator(submit_btn).first
+                    if await sub.is_visible():
+                        await sub.click(force=True)
+                    else:
+                        await page.keyboard.press("Enter")
+                    await page.wait_for_timeout(2500)
+                await page.goto("https://www.disneyplus.com/en-gb/home", wait_until="domcontentloaded")
+                await page.wait_for_timeout(1500)
+        else:
+            # Klik profil utama normal
+            first_profile = profile_button_locator.first
+            await first_profile.wait_for(state="visible", timeout=15000)
+            await page.wait_for_timeout(1000)
 
-        try:
-            await first_profile.click(timeout=5000)
-        except Exception:
-            await first_profile.focus()
-            await page.keyboard.press("Enter")
+            if progress_cb:
+                await progress_cb("👇 Halaman profil muncul, mengklik profil utama…")
 
-        # Pastikan klik profil berhasil memindahkan halaman keluar dari layar pemilihan profil
-        await select_wrapper.wait_for(state="hidden", timeout=20000)
+            try:
+                await first_profile.click(timeout=5000)
+            except Exception:
+                await first_profile.focus()
+                await page.keyboard.press("Enter")
+
+            await select_wrapper.wait_for(state="hidden", timeout=20000)
 
         if telegram_user and "id" in telegram_user:
             await upsert_user(
@@ -280,7 +356,6 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
                 role="customer",
             )
         return {"status": "success", "message": "Login berhasil"}
-
     except Exception as e:
         try:
             if await page.locator('input[type="password"]').is_visible() or await page.locator('.invalid-feedback').is_visible():
@@ -289,7 +364,6 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
             pass
 
         return {"status": "error", "message": f"Gagal melewati layar profil (URL: {page.url}): {str(e)}"}
-
 async def login_mydisney(page, target_email: str, progress_cb: Callable[[str], Awaitable[None]] = None, is_chpass = False, telegram_user: Optional[Dict] = None):
     await page.goto("https://my.disney.com/", wait_until="domcontentloaded")
     btn_login = page.locator("#sign_in")
@@ -473,7 +547,7 @@ async def change_password_mydisney(
             timezone_id="Asia/Jakarta",
             viewport={"width": 1366, "height": 768}
         )
-        await context.route("**/*", block_heavy_resources)
+        await setup_media_blocker(context)
         page = await context.new_page()
         login_res = await login_mydisney(
             page,

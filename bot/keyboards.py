@@ -31,6 +31,20 @@ def get_main_menu_keyboard() -> InlineKeyboardMarkup:
                 style="primary",
             )
         ],
+        [
+            InlineKeyboardButton(
+                text="⚡️ Create All Profiles + 🔑 PIN",
+                callback_data="btn_create_profiles_pin",
+                style="success",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="⚡️ Create All Profiles (No PIN)",
+                callback_data="btn_create_profiles_no_pin",
+                style="primary",
+            )
+        ],
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 

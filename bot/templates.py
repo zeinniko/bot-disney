@@ -55,3 +55,27 @@ TEXT_AUTO_LOGIN_TV = (
     "✅ Contoh:\n"
     "<code>john@example.com|P4ssw0rd|A3KN7X|ABCD1234</code>"
 )
+
+TEXT_CREATE_PROFILES_PIN = (
+    "MODE DIPILIH:\n"
+    "⚡️ <b>Create All Profiles + 🔑 PIN</b>\n\n"
+    "✒️ Kirim data dengan format:\n"
+    "<code>email|password|kode_akses</code>\n\n"
+    "ℹ️ Semua profil yang ada sekarang akan dihapus &amp; dibersihkan, "
+    "lalu dibuat ulang jadi <b>7 profil baru</b> (Profile 0 s/d Profile 6) "
+    "dengan <b>PIN acak unik</b> tiap profil. Daftar Profil &amp; PIN dikirim balik.\n\n"
+    "✅ Contoh:\n"
+    "<code>john@example.com|P4ssw0rd|A3KN7X</code>"
+)
+
+TEXT_CREATE_PROFILES_NO_PIN = (
+    "MODE DIPILIH:\n"
+    "⚡️ <b>Create All Profiles (No PIN)</b>\n\n"
+    "✒️ Kirim data dengan format:\n"
+    "<code>email|password|kode_akses</code>\n\n"
+    "ℹ️ Semua profil yang ada sekarang akan dihapus &amp; dibersihkan, "
+    "lalu dibuat ulang jadi <b>6 profil baru</b> (Profile 1 s/d Profile 6) "
+    "tanpa PIN (profil utama dibiarkan apa adanya). Lebih cepat karena tidak butuh OTP.\n\n"
+    "✅ Contoh:\n"
+    "<code>john@example.com|P4ssw0rd|A3KN7X</code>"
+)

@@ -6,3 +6,5 @@ class MenuState(StatesGroup):
     chpass_signout = State()
     lookup_kick = State()
     auto_login_tv = State()
+    create_profiles_pin = State()
+    create_profiles_no_pin = State()
