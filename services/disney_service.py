@@ -6,6 +6,7 @@ from playwright.async_api import async_playwright
 from config.settings import HEADLESS_MODE
 from services.imap_service import fetch_disney_otp
 from database.db import log_activity, upsert_user, update_account_password
+import os
 
 change_pass_btn = 'button[data-testid="change-password"], [data-testid="change-password"]'
 enter_pass_btn = 'button[data-testid="enter-password-button"]'
