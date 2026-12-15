@@ -115,189 +115,248 @@ async def fill_otp_code_and_sync(page,scope, otp_code: str):
     await page.wait_for_timeout(500)
 
 
-async def login_disney(page, context, email: str, password: str, progress_cb: Callable[[str], Awaitable[None]] = None, is_chpass = False, telegram_user: Optional[Dict] = None, auto_select_profile: bool = True,):  
-    await setup_media_blocker(context)
-    if progress_cb:
-        await progress_cb("🚀 Memulai browser...")
-    await page.goto("https://www.disneyplus.com/en-gb/identity/login", wait_until="domcontentloaded")
-    
-    if progress_cb:
-        await progress_cb("🔵 Login ke Disney+...")
-        await progress_cb("📧 Mengisi email…")
-    
-    email_selector = 'input[data-testid="lookupValue"], #lookupValue, input[name="lookupValue"]'
-    await page.wait_for_selector(email_selector, state="visible", timeout=35000)
-    email_input = page.locator(email_selector).first
-    await email_input.click(force=True)
-    await email_input.fill(email)
-    
-    
-    submit_btn = 'button[data-testid="id-flow-submit"], #id-flow'
-    await page.click(submit_btn)
-    await page.wait_for_timeout(3000)
-
-    # 1. Cek Akun Tidak Terdaftar
-    if await page.is_visible('button[data-testid="registration-prompt-submit-btn"]'):
-        return {"status": "error", "message": "Akun tidak terdaftar"}
-
-    # 2. Cek Confirm Identity / OTP Requirement
-    if await page.is_visible(send_passcode_btn) or await page.is_visible(enter_pass_btn):
-        await page.wait_for_timeout(1000)
-        if is_chpass:
-            if progress_cb:
-                await progress_cb("📩 Menekan tombol Send Passcode…")
-
-            # 1. Klik tombol Send
-            try:
-                send_btn_elem, _ = await get_element(page, send_passcode_btn, timeout=10000)
-                await send_btn_elem.click(force=True)
-            except Exception:
-                await page.click('button[data-testid="send-passcode-button"]', force=True)
-
-            await page.wait_for_timeout(3000)
-
-            if progress_cb:
-                await progress_cb("📩 Mengambil kode OTP terbaru dari IMAP…")
-
-            # 2. Ambil OTP dari IMAP
-            request_time = time.time() - 10
-            otp_confirm = await fetch_disney_otp(email=email, max_wait_seconds=60, since_time=request_time)
-            if not otp_confirm:
-                return {"status": "error", "message": "Gagal mendapatkan OTP Konfirmasi IMAP"}
-
-            # 3. Tunggu input pertama OTP benar-benar siap & visible
-            first_input_selector = '#otp-code-input-otpCode-0'
-            await page.wait_for_selector(first_input_selector, state="visible", timeout=15000)
-            
-            first_input = page.locator(first_input_selector).first
-            await first_input.click(force=True)
-            await page.wait_for_timeout(300)
-
-            # 4. Ketik OTP angka demi angka menggunakan keyboardPlaywright murni (Trigger React State & Next.js secara alami)
-            for digit in str(otp_confirm):
-                await page.keyboard.press(digit)
-                await page.wait_for_timeout(150)
-
-            # 1. Pastikan reCAPTCHA Enterprise v3 sudah selesai memproses atau jalankan eksekusi token secara eksplisit
-            await page.evaluate("""
-                async () => {
-                    if (typeof grecaptcha !== 'undefined' && grecaptcha.enterprise) {
-                        return new Promise((resolve) => {
-                            grecaptcha.enterprise.ready(async () => {
-                                try {
-                                    // Palang atau ambil token reCAPTCHA untuk action redeem/submit
-                                    const token = await grecaptcha.enterprise.execute('6Lcx8hUtAAAAAA3X3cEnP2NXw35jJutlVQ_Fb1Ln', {action: 'submit'});
-                                    // Masukkan token ke dalam form jika dibutuhkan, atau biarkan sistem menangkapnya
-                                    resolve(token);
-                                } catch (e) {
-                                    resolve(null);
-                                }
-                            });
-                        });
-                    }
-                }
-            """)
-
-            # 2. Berikan jeda sejenak setelah reCAPTCHA siap
-            await page.wait_for_timeout(1000)
-
-            # 3. Klik tombol Continue / Redeem OTP menggunakan evaluasi DOM JavaScript
-            await page.evaluate("""
-                const btn = document.querySelector('button[data-testid="redeem-otp"]');
-                if (btn) {
-                    btn.removeAttribute('disabled');
-                    btn.focus();
-                    btn.click();
-                }
-            """)
-
-            await page.wait_for_timeout(10000)
-
-        elif await page.is_visible(enter_pass_btn):
-            await page.click(enter_pass_btn)
-            await page.wait_for_timeout(2000)
-            # 3. Isi Password & Submit
-            if progress_cb:
-                await progress_cb("🔑 Memasukkan password akun…")
-                
-            password_selector = 'input[data-testid="password"], input[type="password"], #password'
-            await page.wait_for_selector(password_selector, state="visible", timeout=10000)
-            await page.fill(password_selector, password)
-            await page.click(submit_btn)
-        else:
-            return {"status": "error", "message": "User not verified"}
-
-    # 4. TUNGGU REDIRECT SELESAI HINGGA LAYAR PROFIL / PIN PROFIL MUNCUL
-    if progress_cb:
-        await progress_cb("👤 Menunggu redirect ke halaman pemilihan profil…")
-
-    select_wrapper = page.locator('[data-testid="select-profile"], [data-testid="select-profile-wrapper"]')
-    profile_button_locator = page.locator(
-        'div[role="list"] button, div[data-testid^="profile-avatar-"][role="button"]'
-    )
-    pin_prompt_locator = page.locator('[data-testid="enter-pin-title"], [data-testid="pin-entry"]').first
-
-    passkey_skip_pattern = re.compile(
-        r"(not\s*now|skip|maybe\s*later|set\s*up\s*later|no\s*thanks|cancel|without\s*passkey|lain\s*kali|lewati)",
-        re.IGNORECASE,
-    )
+async def login_disney(
+    page,
+    context,
+    email: str,
+    password: str,
+    progress_cb: Callable[[str], Awaitable[None]] = None,
+    is_chpass=False,
+    telegram_user: Optional[Dict] = None,
+    auto_select_profile: bool = True,
+):
+    async def capture_fail_screenshot(tag: str = "login_fail") -> str:
+        try:
+            os.makedirs("logs", exist_ok=True)
+            ts = int(time.time())
+            path = f"logs/fail_{tag}_{ts}.png"
+            await page.screenshot(path=path, full_page=True)
+            # Timpa juga file default agar mudah dicek cepat
+            await page.screenshot(path="vps_debug_fail.png", full_page=True)
+            return path
+        except Exception as ss_err:
+            return f"gagal_screenshot: {ss_err}"
 
     try:
-        deadline = asyncio.get_running_loop().time() + 90
-        profile_screen_visible = False
-        passkey_clicked = False
+        await setup_media_blocker(context)
+        if progress_cb:
+            await progress_cb("🚀 Memulai browser...")
+        await page.goto("https://www.disneyplus.com/en-gb/identity/login", wait_until="domcontentloaded")
 
-        while asyncio.get_running_loop().time() < deadline:
-            if await select_wrapper.is_visible():
-                has_profile_list = (
-                    await profile_button_locator.count() > 0
-                    and await profile_button_locator.first.is_visible()
-                )
-                has_direct_pin = await pin_prompt_locator.is_visible()
+        if progress_cb:
+            await progress_cb("🔵 Login ke Disney+...")
+            await progress_cb("📧 Mengisi email…")
 
-                if has_profile_list or has_direct_pin:
-                    profile_screen_visible = True
-                    break
+        email_selector = 'input[data-testid="lookupValue"], #lookupValue, input[name="lookupValue"]'
+        await page.wait_for_selector(email_selector, state="visible", timeout=35000)
+        email_input = page.locator(email_selector).first
+        await email_input.click(force=True)
+        await email_input.fill(email)
 
-            if "/passkey" in page.url:
-                for frame in page.frames:
-                    try:
-                        skip_btn = frame.locator('button, a, [role="button"]').filter(
-                            has_text=passkey_skip_pattern
-                        ).first
+        submit_btn = 'button[data-testid="id-flow-submit"], #id-flow'
+        await page.click(submit_btn)
+        await page.wait_for_timeout(3000)
 
-                        if not await skip_btn.is_visible():
-                            skip_btn = frame.locator(
-                                '[data-testid*="skip" i], [data-testid*="not-now" i], '
-                                '[data-testid*="later" i], [data-testid*="cancel" i], '
-                                'button[kind="secondary"]'
+        # 1. Cek Akun Tidak Terdaftar
+        if await page.is_visible('button[data-testid="registration-prompt-submit-btn"]'):
+            await capture_fail_screenshot("unregistered")
+            return {"status": "error", "message": "Akun tidak terdaftar"}
+
+        # 2. Cek Confirm Identity / OTP Requirement
+        if await page.is_visible(send_passcode_btn) or await page.is_visible(enter_pass_btn):
+            await page.wait_for_timeout(1000)
+            if is_chpass:
+                if progress_cb:
+                    await progress_cb("📩 Menekan tombol Send Passcode…")
+
+                try:
+                    send_btn_elem, _ = await get_element(page, send_passcode_btn, timeout=10000)
+                    await send_btn_elem.click(force=True)
+                except Exception:
+                    await page.click('button[data-testid="send-passcode-button"]', force=True)
+
+                await page.wait_for_timeout(3000)
+
+                if progress_cb:
+                    await progress_cb("📩 Mengambil kode OTP terbaru dari IMAP…")
+
+                request_time = time.time() - 10
+                otp_confirm = await fetch_disney_otp(email=email, max_wait_seconds=60, since_time=request_time)
+                if not otp_confirm:
+                    await capture_fail_screenshot("otp_timeout")
+                    return {"status": "error", "message": "Gagal mendapatkan OTP Konfirmasi IMAP"}
+
+                first_input_selector = '#otp-code-input-otpCode-0'
+                await page.wait_for_selector(first_input_selector, state="visible", timeout=15000)
+
+                first_input = page.locator(first_input_selector).first
+                await first_input.click(force=True)
+                await page.wait_for_timeout(300)
+
+                for digit in str(otp_confirm):
+                    await page.keyboard.press(digit)
+                    await page.wait_for_timeout(150)
+
+                await page.evaluate("""
+                    async () => {
+                        if (typeof grecaptcha !== 'undefined' && grecaptcha.enterprise) {
+                            return new Promise((resolve) => {
+                                grecaptcha.enterprise.ready(async () => {
+                                    try {
+                                        const token = await grecaptcha.enterprise.execute('6Lcx8hUtAAAAAA3X3cEnP2NXw35jJutlVQ_Fb1Ln', {action: 'submit'});
+                                        resolve(token);
+                                    } catch (e) {
+                                        resolve(null);
+                                    }
+                                });
+                            });
+                        }
+                    }
+                """)
+
+                await page.wait_for_timeout(1000)
+
+                await page.evaluate("""
+                    const btn = document.querySelector('button[data-testid="redeem-otp"]');
+                    if (btn) {
+                        btn.removeAttribute('disabled');
+                        btn.focus();
+                        btn.click();
+                    }
+                """)
+
+                await page.wait_for_timeout(10000)
+
+            elif await page.is_visible(enter_pass_btn):
+                await page.click(enter_pass_btn)
+                await page.wait_for_timeout(2000)
+                if progress_cb:
+                    await progress_cb("🔑 Memasukkan password akun…")
+
+                password_selector = 'input[data-testid="password"], input[type="password"], #password'
+                await page.wait_for_selector(password_selector, state="visible", timeout=10000)
+                await page.fill(password_selector, password)
+                await page.click(submit_btn)
+            else:
+                await capture_fail_screenshot("not_verified")
+                return {"status": "error", "message": "User not verified"}
+
+        # 4. TUNGGU REDIRECT SELESAI HINGGA LAYAR PROFIL / PIN PROFIL MUNCUL
+        if progress_cb:
+            await progress_cb("👤 Menunggu redirect ke halaman pemilihan profil…")
+
+        select_wrapper = page.locator('[data-testid="select-profile"], [data-testid="select-profile-wrapper"]')
+        profile_button_locator = page.locator(
+            'div[role="list"] button, div[data-testid^="profile-avatar-"][role="button"]'
+        )
+        pin_prompt_locator = page.locator('[data-testid="enter-pin-title"], [data-testid="pin-entry"]').first
+
+        passkey_skip_pattern = re.compile(
+            r"(not\s*now|skip|maybe\s*later|set\s*up\s*later|no\s*thanks|cancel|without\s*passkey|lain\s*kali|lewati)",
+            re.IGNORECASE,
+        )
+
+        try:
+            deadline = asyncio.get_running_loop().time() + 90
+            profile_screen_visible = False
+            passkey_clicked = False
+
+            while asyncio.get_running_loop().time() < deadline:
+                if await select_wrapper.is_visible():
+                    has_profile_list = (
+                        await profile_button_locator.count() > 0
+                        and await profile_button_locator.first.is_visible()
+                    )
+                    has_direct_pin = await pin_prompt_locator.is_visible()
+
+                    if has_profile_list or has_direct_pin:
+                        profile_screen_visible = True
+                        break
+
+                if "/passkey" in page.url:
+                    for frame in page.frames:
+                        try:
+                            skip_btn = frame.locator('button, a, [role="button"]').filter(
+                                has_text=passkey_skip_pattern
                             ).first
 
-                        if await skip_btn.is_visible():
-                            if not passkey_clicked and progress_cb:
-                                await progress_cb("⏭️ Melewati layar Passkey, menunggu halaman profil…")
-                            await skip_btn.click(timeout=3000)
-                            passkey_clicked = True
-                            await page.wait_for_timeout(1500)
-                            break
-                    except Exception:
-                        continue
+                            if not await skip_btn.is_visible():
+                                skip_btn = frame.locator(
+                                    '[data-testid*="skip" i], [data-testid*="not-now" i], '
+                                    '[data-testid*="later" i], [data-testid*="cancel" i], '
+                                    'button[kind="secondary"]'
+                                ).first
 
-            await page.wait_for_timeout(500)
+                            if await skip_btn.is_visible():
+                                if not passkey_clicked and progress_cb:
+                                    await progress_cb("⏭️ Melewati layar Passkey, menunggu halaman profil…")
+                                await skip_btn.click(timeout=3000)
+                                passkey_clicked = True
+                                await page.wait_for_timeout(1500)
+                                break
+                        except Exception:
+                            continue
 
-        # 1. Validasi layar profil / PIN benar-benar tampil
-        if not profile_screen_visible:
-            visible_buttons = []
-            try:
-                btns = await page.locator('button, a, [role="button"]').all_inner_texts()
-                visible_buttons = [b.strip() for b in btns if b.strip()]
-            except Exception:
-                pass
-            detail_btn = f" | Tombol terlihat: {visible_buttons}" if visible_buttons else ""
-            raise TimeoutError(f"Halaman pemilihan profil belum muncul hingga batas waktu habis{detail_btn}")
+                await page.wait_for_timeout(500)
 
-        # 2. BERHENTI DI SINI JIKA DIPANGGIL OLEH CREATE/MANAGE PROFILE SERVICE
-        if not auto_select_profile:
+            if not profile_screen_visible:
+                visible_buttons = []
+                try:
+                    btns = await page.locator('button, a, [role="button"]').all_inner_texts()
+                    visible_buttons = [b.strip() for b in btns if b.strip()]
+                except Exception:
+                    pass
+                detail_btn = f" | Tombol terlihat: {visible_buttons}" if visible_buttons else ""
+                raise TimeoutError(f"Halaman pemilihan profil belum muncul hingga batas waktu habis{detail_btn}")
+
+            if not auto_select_profile:
+                if telegram_user and "id" in telegram_user:
+                    await upsert_user(
+                        telegram_id=telegram_user["id"],
+                        username=telegram_user.get("username"),
+                        full_name=telegram_user.get("full_name"),
+                        role="customer",
+                    )
+                return {"status": "success", "message": "Login berhasil (halaman profil siap)"}
+
+            if await pin_prompt_locator.is_visible():
+                if progress_cb:
+                    await progress_cb("🔓 Profil utama terkunci PIN, membuka kunci via 'Forgot your PIN?'…")
+                forgot_link = page.locator('a[data-testid="pin-entry-forgot-pin"]').first
+                if await forgot_link.is_visible():
+                    await forgot_link.click(force=True)
+                    await page.wait_for_timeout(1500)
+                    enter_pass = page.locator('button[data-testid="enter-password-button"]').first
+                    if await enter_pass.is_visible():
+                        await enter_pass.click(force=True)
+                        await page.wait_for_timeout(1200)
+                    pass_input = page.locator(password_selector).first
+                    if await pass_input.is_visible():
+                        await pass_input.fill(password)
+                        sub = page.locator(submit_btn).first
+                        if await sub.is_visible():
+                            await sub.click(force=True)
+                        else:
+                            await page.keyboard.press("Enter")
+                        await page.wait_for_timeout(2500)
+                    await page.goto("https://www.disneyplus.com/en-gb/home", wait_until="domcontentloaded")
+                    await page.wait_for_timeout(1500)
+            else:
+                first_profile = profile_button_locator.first
+                await first_profile.wait_for(state="visible", timeout=15000)
+                await page.wait_for_timeout(1000)
+
+                if progress_cb:
+                    await progress_cb("👇 Halaman profil muncul, mengklik profil utama…")
+
+                try:
+                    await first_profile.click(timeout=5000)
+                except Exception:
+                    await first_profile.focus()
+                    await page.keyboard.press("Enter")
+
+                await select_wrapper.wait_for(state="hidden", timeout=20000)
+
             if telegram_user and "id" in telegram_user:
                 await upsert_user(
                     telegram_id=telegram_user["id"],
@@ -305,65 +364,26 @@ async def login_disney(page, context, email: str, password: str, progress_cb: Ca
                     full_name=telegram_user.get("full_name"),
                     role="customer",
                 )
-            return {"status": "success", "message": "Login berhasil (halaman profil siap)"}
+            return {"status": "success", "message": "Login berhasil"}
 
-        # 3. Jika auto_select_profile=True (login normal) & tertahan di layar PIN profil tunggal,
-        #    reset PIN via 'Forgot your PIN?' lalu masuk ke /home
-        if await pin_prompt_locator.is_visible():
-            if progress_cb:
-                await progress_cb("🔓 Profil utama terkunci PIN, membuka kunci via 'Forgot your PIN?'…")
-            forgot_link = page.locator('a[data-testid="pin-entry-forgot-pin"]').first
-            if await forgot_link.is_visible():
-                await forgot_link.click(force=True)
-                await page.wait_for_timeout(1500)
-                enter_pass = page.locator('button[data-testid="enter-password-button"]').first
-                if await enter_pass.is_visible():
-                    await enter_pass.click(force=True)
-                    await page.wait_for_timeout(1200)
-                pass_input = page.locator(password_selector).first
-                if await pass_input.is_visible():
-                    await pass_input.fill(password)
-                    sub = page.locator(submit_btn).first
-                    if await sub.is_visible():
-                        await sub.click(force=True)
-                    else:
-                        await page.keyboard.press("Enter")
-                    await page.wait_for_timeout(2500)
-                await page.goto("https://www.disneyplus.com/en-gb/home", wait_until="domcontentloaded")
-                await page.wait_for_timeout(1500)
-        else:
-            # Klik profil utama normal
-            first_profile = profile_button_locator.first
-            await first_profile.wait_for(state="visible", timeout=15000)
-            await page.wait_for_timeout(1000)
-
-            if progress_cb:
-                await progress_cb("👇 Halaman profil muncul, mengklik profil utama…")
-
+        except Exception as e:
+            ss_path = await capture_fail_screenshot("profile_stage")
             try:
-                await first_profile.click(timeout=5000)
+                if await page.locator('input[type="password"]').is_visible() or await page.locator('.invalid-feedback').is_visible():
+                    return {"status": "error", "message": f"Password salah (SS: {ss_path})"}
             except Exception:
-                await first_profile.focus()
-                await page.keyboard.press("Enter")
+                pass
 
-            await select_wrapper.wait_for(state="hidden", timeout=20000)
+            return {"status": "error", "message": f"Gagal melewati layar profil (URL: {page.url} | SS: {ss_path}): {str(e)}"}
 
-        if telegram_user and "id" in telegram_user:
-            await upsert_user(
-                telegram_id=telegram_user["id"],
-                username=telegram_user.get("username"),
-                full_name=telegram_user.get("full_name"),
-                role="customer",
-            )
-        return {"status": "success", "message": "Login berhasil"}
     except Exception as e:
-        try:
-            if await page.locator('input[type="password"]').is_visible() or await page.locator('.invalid-feedback').is_visible():
-                return {"status": "error", "message": "Password salah"}
-        except Exception:
-            pass
-
-        return {"status": "error", "message": f"Gagal melewati layar profil (URL: {page.url}): {str(e)}"}
+        # Menangkap semua error sebelum layar profil (termasuk timeout lookupValue email)
+        ss_path = await capture_fail_screenshot("login_stage")
+        return {
+            "status": "error",
+            "message": f"Gagal pada tahap login (URL: {page.url} | SS: {ss_path}): {str(e)}"
+        }
+        
 async def login_mydisney(page, target_email: str, progress_cb: Callable[[str], Awaitable[None]] = None, is_chpass = False, telegram_user: Optional[Dict] = None):
     await page.goto("https://my.disney.com/", wait_until="domcontentloaded")
     btn_login = page.locator("#sign_in")
